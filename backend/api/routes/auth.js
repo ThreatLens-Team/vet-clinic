@@ -329,6 +329,18 @@ router.post("/login", async (req, res) => {
 		}
 
 		if (Number(rows[0].isDeactivated) === 1) {
+			// Record a blocked login without exposing credentials.
+			logSecurityEvent({
+				event_type: "LOGIN_FAILURE",
+				result: "FAILURE",
+				user_id: rows[0].userID,
+				email: rows[0].email,
+				user_type: rows[0].userType,
+				source_ip: req.ip,
+				reason: "ACCOUNT_DEACTIVATED",
+				http_status: 403,
+			});
+
 			return res.status(403).json({ message: "Cannot sign in to this account because it has been deactivated" });
 		}
 
