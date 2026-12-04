@@ -4,6 +4,7 @@ import path from "path";
 import multer from "multer";
 import { pool } from "../db.js";
 import { requireAuth } from "../lib/authMiddleware.js";
+import { logSecurityEvent } from "../lib/securityLogger.js";
 
 const router = express.Router();
 
@@ -266,6 +267,7 @@ router.put("/", requireAuth, async (req, res) => {
 		/*
 			The WHERE clause uses the authenticated session userID.
 		*/
+		const beforeUpdateRows = await selectProfileRow(userID);
 		params.push(userID);
 
 		/*
@@ -287,6 +289,27 @@ router.put("/", requireAuth, async (req, res) => {
 		if (!rows.length) {
 			res.status(404).json({ error: "user not found" });
 			return;
+		}
+
+		const changedFields = beforeUpdateRows.length
+			? allowedFields.filter((field) =>
+				Object.prototype.hasOwnProperty.call(body, field) &&
+				normalizeString(beforeUpdateRows[0][field]) !==
+				normalizeString(rows[0][field])
+			)
+			: [];
+
+		if (changedFields.length > 0) {
+			logSecurityEvent({
+				event_type: "ACCOUNT_UPDATED",
+				result: "SUCCESS",
+				user_id: userID,
+				actor_user_id: userID,
+				target_user_id: userID,
+				source_ip: req.ip,
+				changed_fields: changedFields,
+				reason: "PROFILE_UPDATED",
+			});
 		}
 
 		res.json(mapProfileRow(rows[0]));
