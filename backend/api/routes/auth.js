@@ -55,6 +55,8 @@ function validatePassword(password) {
 	/*
 		The password satisfied all validation rules.
 	*/
+	if (!/[^A-Za-z0-9]/.test(password)) return { ok: false, message: "Password needs at least one special character" };
+
 	return { ok: true, message: "" };
 }
 
