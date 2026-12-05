@@ -1,5 +1,5 @@
 import express from "express";
-import crypto from "crypto";
+import { hashPassword, verifyPassword } from "../lib/passwordSecurity.js";
 import { pool } from "../db.js";
 import { logSecurityEvent } from "../lib/securityLogger.js";
 import { requireAuth } from "../lib/authMiddleware.js";
@@ -61,13 +61,6 @@ function validatePassword(password) {
 	return { ok: true, message: "" };
 }
 
-function md5(text) {
-	/*
-		Hash the given text using MD5 so the raw password is not stored
-		directly in the database.
-	*/
-	return crypto.createHash("md5").update(text).digest("hex");
-}
 
 function normalizeEmail(emailRaw) {
 	/*
@@ -127,20 +120,31 @@ function shouldGrantAdmin(adminCodeRaw) {
 	return code === secret;
 }
 
-function attachSessionIfPresent(req, user) {
-	/*
-		If the request or session object is missing, there is nowhere
-		to store login state, so stop safely.
-	*/
-	if (!req || !req.session) return;
+async function attachSessionIfPresent(req, user) {
+  if (!req?.session) {
+    throw new Error("Session middleware is required");
+  }
 
-	/*
-		Store the authenticated user's key identity fields in the
-		session so later requests can recognize who is logged in.
-	*/
-	req.session.userID = user.userID;
-	req.session.email = user.email;
-	req.session.userType = user.userType;
+  // Replace the previous session ID after authentication.
+  await new Promise((resolve, reject) => {
+    req.session.regenerate((err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+
+  // Store only the authenticated identity.
+  req.session.userID = user.userID;
+  req.session.email = user.email;
+  req.session.userType = user.userType;
+
+  // Ensure MySQL has saved the session before responding.
+  await new Promise((resolve, reject) => {
+    req.session.save((err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
 }
 
 function buildAuthUser(row) {
@@ -226,7 +230,7 @@ router.post("/register", async (req, res) => {
 		/*
 			Hash the password before inserting it into the database.
 		*/
-		const enc = md5(password);
+		const enc = await hashPassword(password);
 
 		/*
 			Create the new customer record in the database.
@@ -249,7 +253,7 @@ router.post("/register", async (req, res) => {
 			If sessions are available, immediately log the new user in
 			by attaching their identity data to the session.
 		*/
-		attachSessionIfPresent(req, user);
+		await attachSessionIfPresent(req, user);
 
 		/*
 			Record the successful creation of the new Vet Clinic account.
@@ -298,21 +302,24 @@ router.post("/login", async (req, res) => {
 		*/
 		email = normalizeEmail(email);
 		password = String(password);
-		const enc = md5(password);
 
 		/*
 			Look for exactly one matching user whose email and hashed
 			password match the provided credentials.
 		*/
 		const [rows] = await pool.execute(
-			"SELECT userID, email, userType, isDeactivated FROM customer WHERE email = ? AND password = ? LIMIT 1",
-			[email, enc]
+			"SELECT userID, email, userType, isDeactivated, password FROM customer WHERE email = ? LIMIT 1",
+			[email]
 		);
 
 		/*
 			If no row matched, then the login credentials are invalid.
 		*/
-		if (rows.length === 0) {
+		const passwordCheck = rows.length > 0
+		  ? await verifyPassword(password, rows[0].password)
+		  : { valid: false, needsUpgrade: false };
+
+		if (rows.length === 0 || !passwordCheck.valid) {
 
 			/*
 			    Record the failed authentication attempt for ThreatLens.
@@ -350,13 +357,24 @@ router.post("/login", async (req, res) => {
 		/*
 			Build the authenticated user object from the database row.
 		*/
+		if (passwordCheck.needsUpgrade) {
+		  const upgradedHash = await hashPassword(password);
+		  const [updateResult] = await pool.execute(
+		    "UPDATE customer SET password = ? WHERE userID = ? AND password = ?",
+		    [upgradedHash, rows[0].userID, rows[0].password]
+		  );
+		  if (updateResult.affectedRows !== 1) {
+		    return res.status(409).json({ message: "Account changed during login. Please try again." });
+		  }
+		}
+
 		const user = buildAuthUser(rows[0]);
 
 		/*
 			Store this user's identity in the session so future requests
 			can treat them as logged in.
 		*/
-		attachSessionIfPresent(req, user);
+		await attachSessionIfPresent(req, user);
 		/*
             Record the successful authentication event for ThreatLens.
         */

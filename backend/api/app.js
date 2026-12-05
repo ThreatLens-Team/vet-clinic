@@ -1,7 +1,10 @@
 import express from "express";
 import cors from "cors";
+import { loginLimiter, registerLimiter } from "./lib/authRateLimit.js";
+import { deleteExpiredRateLimitCounters } from "./lib/mysqlRateLimitStore.js";
 import dotenv from "dotenv";
 import session from "express-session";
+import MySQLStoreFactory from "express-mysql-session";
 import { pool } from "./db.js";
 
 import inventoryRoutes from "./routes/inventory.js";
@@ -31,7 +34,7 @@ dotenv.config();
 
 const app = express();
 
-app.set("trust proxy", 1);
+app.set("trust proxy", "loopback");
 
 app.use(cors({
 	origin: process.env.FRONTEND_ORIGIN || "http://localhost:5173",
@@ -41,17 +44,38 @@ app.use(cors({
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+const MySQLStore = MySQLStoreFactory(session);
+
+const sessionStore = new MySQLStore({
+  createDatabaseTable: false,
+  clearExpired: true,
+  checkExpirationInterval: 15 * 60 * 1000,
+  endConnectionOnClose: false,
+  expiration: 7 * 24 * 60 * 60 * 1000,
+}, pool);
+
+if (!process.env.SESSION_SECRET ||
+    process.env.SESSION_SECRET.length < 32) {
+  throw new Error("A strong SESSION_SECRET is required");
+}
+
+if (process.env.NODE_ENV === "production" &&
+    process.env.SESSION_COOKIE_SECURE === "false") {
+  throw new Error("Production requires secure session cookies");
+}
+
 app.use(session({
-	name: "vet.sid",
-	secret: process.env.SESSION_SECRET || "dev_secret_change_me",
-	resave: false,
-	saveUninitialized: false,
-	cookie: {
-		httpOnly: true,
-		sameSite: "lax",
-		secure: false,
-		maxAge: 1000 * 60 * 60 * 24 * 7,
-	},
+  name: "vet.sid",
+  store: sessionStore,
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.SESSION_COOKIE_SECURE !== "false",
+    maxAge: 1000 * 60 * 60 * 24 * 7,
+  },
 }));
 
 app.get("/api/db-test", async (_req, res) => {
@@ -70,7 +94,30 @@ app.use("/api/staff", staffAvailabilityRoutes);
 app.use("/api/staff", staffRoutes);
 app.use("/api/staff", staffAppointmentsRoutes);
 app.use("/api/resources", resourcesRoutes);
+app.post("/api/auth/login", loginLimiter);
+app.post("/api/auth/register", registerLimiter);
 app.use("/api/auth", authRoutes);
+
+// Periodically remove expired authentication rate-limit counters.
+let rateLimitCleanupRunning = false;
+
+const rateLimitCleanupTimer = setInterval(async () => {
+    if (rateLimitCleanupRunning) return;
+    rateLimitCleanupRunning = true;
+
+    try {
+        const removed = await deleteExpiredRateLimitCounters();
+        if (removed > 0) {
+            console.log(`Expired rate-limit counters removed: ${removed}`);
+        }
+    } catch (error) {
+        console.error("Rate-limit cleanup failed", error);
+    } finally {
+        rateLimitCleanupRunning = false;
+    }
+}, 5 * 60 * 1000);
+
+rateLimitCleanupTimer.unref();
 app.use("/api/medicine", medicineRoutes);
 app.use("/api/equipment", equipmentRoutes);
 
