@@ -2,6 +2,7 @@ import express from "express";
 import crypto from "crypto";
 import { pool } from "../db.js";
 import { logSecurityEvent } from "../lib/securityLogger.js";
+import { requireAuth } from "../lib/authMiddleware.js";
 
 const router = express.Router();
 
@@ -383,7 +384,10 @@ router.post("/login", async (req, res) => {
 	}
 });
 
-router.get("/me", async (req, res) => {
+router.get("/me", (req, res, next) => {
+    if (!req.session?.userID) return next();
+    return requireAuth(req, res, next);
+}, async (req, res) => {
 	/*
 		Read the current session identity fields. These are what tell us
 		who is currently logged in for this request.

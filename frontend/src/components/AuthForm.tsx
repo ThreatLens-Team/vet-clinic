@@ -141,7 +141,11 @@ export default function AuthForm({ mode, onSubmit, isSubmitting = false }: AuthF
 		}
 
 		// password validation
-		const passwordMessage = validatePassword(password);
+		const passwordMessage = mode === "register"
+            ? validatePassword(password)
+            : password.length === 0
+                ? "Enter your password."
+                : "";
 		if (passwordMessage) {
 			setFieldPasswordError(passwordMessage);
 			ok = false;
